@@ -5,6 +5,8 @@ import queue
 import threading
 import re
 import json
+import urllib.request
+import urllib.parse
 from urllib.parse import quote
 from dotenv import load_dotenv
 import os
@@ -16,11 +18,12 @@ import supybot.world as world
 import contextlib  # For better connection management
 from datetime import datetime, date, time as datetime_time
 from functools import lru_cache
-from supybot.commands import wrap, optional
+from supybot.commands import wrap, many, optional
 from concurrent.futures import ThreadPoolExecutor
 from threading import Thread, Lock
 from collections import OrderedDict
 from pathlib import Path
+from datetime import datetime, timezone
 import functools
 
 # Load .env from the plugin directory
@@ -58,11 +61,27 @@ class DiscogsRateLimiter:
             
             self.calls.append(time.time())
 
+class SectionColorMap(dict):
+    """Exact SECTION -> colorized string, with a prefix fallback so families
+    that all share one color don't need to be listed individually."""
+    # Only add families where EVERY member is self-colored with that color.
+    PREFIX_COLORS = (
+        ("X264", "02"),
+        ("X265", "11"),
+    )
+    def get(self, key, default=None):
+        if key in self:
+            return dict.get(self, key)
+        for prefix, color in self.PREFIX_COLORS:
+            if key.startswith(prefix):
+                return f"\003{color}{key}\003"
+        return default
+    
 class PreDBSQL(callbacks.Plugin):
     """Tracks pre database entries and announces them."""
 
     # Map the section to its colorized string
-    section_colors = {
+    section_colors = SectionColorMap({
 # PRE / SCENENOTiCE
         "PRE": "\00304PRE\003",
         "SPAM": "\00304SPAM\003",        
@@ -88,6 +107,7 @@ class PreDBSQL(callbacks.Plugin):
         "TV-UHD-FR": "\00306TV-UHD-FR\003",
         "TV-UHD-CZ": "\00306TV-UHD-CZ\003",
         "TV-UHD-NL": "\00306TV-UHD-NL\003",
+        "TV-UHD-ES": "\00306TV-UHD-ES\003",
 
         "TV-HD-NL": "\00306TV-HD-NL\003",
         "TV-HD-IT": "\00306TV-HD-IT\003",
@@ -118,6 +138,15 @@ class PreDBSQL(callbacks.Plugin):
         "TV-HDRiP": "\00306TV-HDRiP\003",
         "TV-HD-NORDiC": "\00306TV-HD-NORDiC\003",
         "TV-UHD-NORDiC": "\00306TV-UHD-NORDiC\003",
+        "TV-2160P-IT": "\00306TV-UHD-FR\003",
+        "TV-2160P-PL": "\00306TV-UHD-PL\003",
+        "TV-720P-PL": "\00306TV-HD-PL\003",
+        "X264-HD-720P": "\00306TV-HD\003",
+        "TV-2160P": "\00306TV-UHD\003",
+        "TV-1080P": "\00306TV-HD\003",
+        "TV-1080P-FR": "\00306TV-HD-FR\003",
+        "TV-720P-FR": "\00306TV-HD-FR\003",
+        "TV-1080P-PL": "\00306TV-HD-PL\003",
 # XVID
         "XVID": "\00306XVID\003",
 
@@ -130,49 +159,8 @@ class PreDBSQL(callbacks.Plugin):
         "DVDR": "\0035DVDR\003",
         "DVDR-DE": "\0035DVDR-DE\003", 
 # X264
-        "X264-UHD": "\00302X264-UHD\003",   
-        "X264-UHD-NL": "\00302X264-UHD-NL\003",
-        "X264-UHD-IT": "\00302X264-UHD-IT\003",  
-        "X264-UHD-PL": "\00302X264-UHD-PL\003",
-        "X264-UHD-FR": "\00302X264-UHD-FR\003",
-        "X264-UHD-DE": "\00302X264-UHD-DE\003",
-        "X264-UHD-CZ": "\00302X264-UHD-CZ\003",
-        "X264-UHD-ES": "\00302X264-UHD-ES\003",        
-        "X264-UHD-SP": "\00302X264-UHD-SP\003",
-        "X264-UHD-NORDiC": "\00302X264-UHD-NORDiC\003",  
-
-        "X264": "\00302X264\003",
-        "X264-SD": "\00302X264-SD\003",        
-        "X264-HD": "\00302X264-HD\003",
-        "X264-HD-NL": "\00302X264-HD-NL\003",
-        "X264-HD-IT": "\00302X264-HD-IT\003",
-        "X264-HD-PL": "\00302X264-HD-PL\003",
-        "X264-HD-FR": "\00302X264-HD-FR\003",
-        "X264-HD-DE": "\00302X264-HD-DE\003",
-        "X264-HD-CZ": "\00302X264-HD-CZ\003",
-        "X264-HD-ES": "\00302X264-HD-ES\003",
-        "X264-HD-SP": "\00302X264-HD-SP\003",  
-        "X264-HD-NORDiC": "\00302X264-HD-NORDiC\003",
-
-        "X264-SD-NL": "\00302X264-SD-NL\003",
-        "X264-SD-IT": "\00302X264-SD-IT\003",
-        "X264-SD-PL": "\00302X264-SD-PL\003",
-        "X264-SD-FR": "\00302X264-SD-FR\003",     
-        "X264-SD-DE": "\00302X264-SD-DE\003",
-        "X264-SD-CZ": "\00302X264-SD-CZ\003",
-        "X264-SD-ES": "\00302X264-SD-ES\003",
-#X265
-        "X265": "\00311X265\003",
-        "X265-NORDiC": "\00311X265-NORDIC\003",
-        "X265-HD": "\00311X265-HD\003",
-        "X265-NL": "\00311X265-NL\003",
-        "X265-IT": "\00311X265-IT\003",        
-        "X265-PL": "\00311X265-PL\003",
-        "X265-FR": "\00311X265-FR\003",
-        "X265-DE": "\00311X265-DE\003",
-        "X265-CZ": "\00311X265-CZ\003",
-        "X265-ES": "\00311X265-ES\003",
-        "X265-SP": "\00311X265-SP\003",        
+        "X264-HD-1080P-DE": "\00302X264-HD-DE\003",
+     
 # BLURAY
         "BLURAY-AVC": "\00312BLURAY\003",
         "BLURAY": "\00312BLURAY\003",
@@ -217,8 +205,17 @@ class PreDBSQL(callbacks.Plugin):
         "BOOKWARE-0DAY": "\00309BOOKWARE-0DAY\003",        
         "EBOOK": "\00309EBOOK\003",
         "EBOOK-FOREIGN": "\00309EBOOK-FOREIGN\003",
-    }
+    })
 
+    # Release-name language word -> X264 section suffix (edit here, next to section_colors)
+    LANGUAGE_TAGS = {
+        "german": "DE", "dutch": "NL", "flemish": "NL",
+        "italian": "IT", "french": "FR", "truefrench": "FR",
+        "czech": "CZ", "polish": "PL", "spanish": "ES",
+        "swedish": "NORDiC", "danish": "NORDiC",
+        "norwegian": "NORDiC", "finnish": "NORDiC",
+    }    
+    
     MUSIC_SECTIONS = {
         'MP3', 'MP3-WEB', 'FLAC', 'FLAC-WEB', 'FLACFR', 
         'FLAC-FR', 'ABOOK', 'MVID', 'MViD', 'MDVDR', 'MBLURAY'
@@ -304,13 +301,6 @@ class PreDBSQL(callbacks.Plugin):
         'charset': 'utf8mb4',
         'collation': 'utf8mb4_unicode_ci'
     }
-        # Create connection pool
-        #self.connection_pool = mysql.connector.pooling.MySQLConnectionPool(
-        #    pool_name="predb_pool",
-        #    pool_size=5,  # Adjust based on your needs
-        #    pool_reset_session=True,
-        #    **self.db_config
-        #)
         self.connection_pool = None
         self._pool_lock = threading.Lock()
         self._pool_retry_after = 0         
@@ -386,6 +376,114 @@ class PreDBSQL(callbacks.Plugin):
             "!undelpre": self.handle_addundelpre,
         }
 
+    def format_unixtime(self, ts):
+        """Return 'unixtime (YYYY-MM-DD HH:MM:SS GMT)' or raw value if invalid"""
+        try:
+            dt = datetime.fromtimestamp(int(ts), tz=timezone.utc)
+            return f"{ts} ({dt.strftime('%Y-%m-%d %H:%M:%S')} GMT)"
+        except (ValueError, TypeError, OSError):
+            return str(ts)
+        
+    # ── PreDB sources ────────────────────────────────────────────────
+    # Each returns a dict using predb.club's native field names
+    # (name / preAt / cat / size / files) plus _source, or None on a miss.
+
+    def _lookup_pre_club(self, releasename):
+        """Look up release on predb.club."""
+        try:
+            url = "https://predb.club/api/v1/?" + urllib.parse.urlencode({"q": releasename})
+            req = urllib.request.Request(url, headers={"User-Agent": "LimnoriaPreDB/1.0"})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.load(resp)
+            for row in data.get("data", {}).get("rows", []):
+                if row.get("name") == releasename and row.get("preAt"):
+                    row["_source"] = "predb.club"
+                    return row
+        except Exception as e:
+            self.log.warning(f"predb.club lookup failed for {releasename}: {e}")
+        return None
+
+    def _lookup_pre_net(self, releasename):
+        """Look up release on predb.net (normalized to predb.club's field names)."""
+        try:
+            url = "https://api.predb.net/?" + urllib.parse.urlencode({"q": releasename, "type": "pre"})
+            req = urllib.request.Request(url, headers={"User-Agent": "LimnoriaPreDB/1.0"})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.load(resp)
+            for row in data.get("data", []):                       # data is a flat list here
+                if row.get("release") == releasename and row.get("pretime"):
+                    return {
+                        "name":    row.get("release"),
+                        "preAt":   row.get("pretime"),
+                        "cat":     row.get("section"),
+                        "size":    row.get("size"),
+                        "files":   row.get("files"),
+                        "_source": "predb.net",
+                    }
+        except Exception as e:
+            self.log.warning(f"predb.net lookup failed for {releasename}: {e}")
+        return None
+
+    def _lookup_pre(self, releasename):
+        """Look up a release across predb sources in order.
+        Returns a normalized dict (name/preAt/cat/size/files/_source) or None."""
+        for source in (self._lookup_pre_club, self._lookup_pre_net):
+            row = source(releasename)
+            if row:
+                return row
+        return None        
+
+    # ── predb category -> your section scheme ────────────────────────
+    NORDIC_CC = {"DK", "SE", "SV", "NO", "NB", "FI", "IS"}
+
+    # Exact overrides for anything the rule below can't derive (predb-cat: your-section)
+    SECTION_ALIASES = {
+        # "SOME-PREDB-CAT": "YOUR-SECTION",
+    }
+
+    def _normalize_section(self, cat, releasename=None):
+        """Translate a predb category onto your own section scheme.
+        e.g. TV-1080P-DK -> TV-HD-NORDiC. Unknown categories pass through."""
+        if not cat:
+            return cat
+        c = cat.strip().upper()
+
+        # 1. Exact override wins
+        if c in self.SECTION_ALIASES:
+            return self.SECTION_ALIASES[c]
+
+        # 1b. Bare codec family -> add resolution from the release name (X265 -> X265-UHD)
+        if releasename and c in ("X264", "X265"):
+            res = self._resolution_from_name(releasename)
+            if res:
+                return f"{c}-{res}"        
+
+        # 2. Rule: <PREFIX>-<RES>-<CC>  ->  <PREFIX>-<HD|UHD|SD>-NORDiC
+        parts = c.split("-")
+        if len(parts) >= 3:
+            prefix = "-".join(parts[:-2])          # TV, X264, X265, ...
+            res_tok, cc = parts[-2], parts[-1]
+            res = ("UHD" if res_tok in ("2160P", "UHD")
+                   else "HD" if res_tok in ("1080P", "720P", "HD")
+                   else "SD" if res_tok == "SD"
+                   else None)
+            if res and cc in self.NORDIC_CC:
+                return f"{prefix}-{res}-NORDiC"
+
+        return cat   # no rule matched -> leave it as predb gave it
+
+    @staticmethod
+    def _resolution_from_name(name):
+        """Pull a resolution bucket (UHD/HD/SD) out of a release name, or None."""
+        n = name.lower()
+        if "2160p" in n or "uhd" in n or "4k" in n:
+            return "UHD"
+        if "1080p" in n or "720p" in n:
+            return "HD"
+        if "576p" in n or "480p" in n:
+            return "SD"
+        return None
+            
     def discogs(self, irc, msg, args, releasename):
         """<releasename> - Search Discogs for a music release and update the URL in the database
         
@@ -1195,8 +1293,8 @@ class PreDBSQL(callbacks.Plugin):
         if len(args) < 2:
             irc.reply("Usage: +unixtime <releasename> <unixtime>")
             return
-
-        releasename, new_unixtime = args[0], args[1]
+        new_unixtime = args[-1]
+        releasename = " ".join(args[:-1])
 
         # Ensure the provided unixtime is a valid integer
         try:
@@ -1384,7 +1482,7 @@ class PreDBSQL(callbacks.Plugin):
             nfo_text, sfv_text = nfo_sfv_future.result()
             srr_text = srr_future.result()
             # Info and section        
-            info_string = f"[ \x033INFO\x03: {size} MB, {files} Files ] " if size and files else ""
+            info_string = f"[ \x033INFO\x03: {size} MB, in {files} Files ] " if size and files else ""
             section_and_genre = f"[ {section_formatted} / {genre} ]" if genre and genre.lower() != 'null' else f"[ {section_formatted} ]"
 
             nuke_status = {
@@ -2798,6 +2896,46 @@ class PreDBSQL(callbacks.Plugin):
     # ========================
     # BACKGROUND TASK HANDLING
     # ========================
+    def _remap_bluray_section(self, releasename, section):
+        """Reclassify a BLURAY-tagged release as the matching X264 section when
+        it's actually a BluRay AVC/x264 *encode*, not a full disc / remux."""
+        if (section or "").strip().upper() != "BLURAY":
+            return section
+
+        name = releasename.lower()
+
+        # Real full disc / remux stays BLURAY
+        if any(t in name for t in ("complete", "remux", ".iso",
+                                   "bd25", "bd50", "bd66", "bd100", "vc-1")):
+            return section
+
+        # Must look like a BluRay-source AVC/x264 encode (tokens, not substrings)
+        is_bluray = bool(re.search(r'blu[.\-_ ]?ray', name))
+        is_avc = bool(re.search(r'(?:^|[.\-_ ])(avc|x264|h[.\-_ ]?264)(?:$|[.\-_ ])', name))
+        if not (is_bluray and is_avc):
+            return section
+
+        # Resolution bucket
+        if "2160p" in name or "uhd" in name:
+            res = "UHD"
+        elif "1080p" in name or "720p" in name:
+            res = "HD"
+        else:
+            res = "SD"
+
+        # Language suffix — map lives up top next to section_colors (LANGUAGE_TAGS)
+        lang = ""
+        for tag, suffix in self.LANGUAGE_TAGS.items():
+            if tag in name:
+                lang = suffix
+                break
+
+        new_section = f"X264-{res}-{lang}" if lang else f"X264-{res}"
+        if new_section not in self.section_colors:
+            new_section = f"X264-{res}"   # fall back to a key that exists
+        self.log.info(f"Remapped BLURAY -> {new_section} for {releasename}")
+        return new_section
+        
     @authorized_only(["CTW_PRE", "klapvogn"])
     def handle_addpre(self, irc, msg, args):
         """Threadpool-based addpre handler"""
@@ -2807,6 +2945,7 @@ class PreDBSQL(callbacks.Plugin):
             return
         
         releasename, section = args[0], args[1]
+        section = self._remap_bluray_section(releasename, section)
         group = releasename.split('-')[-1] if '-' in releasename else None
         
         # Submit to thread pool
@@ -3345,75 +3484,41 @@ class PreDBSQL(callbacks.Plugin):
     # ===================
     # DATABASE STATISTICS
     # ===================
-    def _get_db_stats_cached(self, cache_key):
-        """Cached database statistics with optimized caching"""
-        # Return cached result if same cache key
-        if self._last_cache_key == cache_key and self._cached_stats:
-            return self._cached_stats
-        
-        # Check if we need to refresh cache
-        if self._last_cache_key != cache_key:
-            self._cached_stats = self._get_db_stats(cache_key)
-            self._last_cache_key = cache_key
-        
-        return self._cached_stats
-
-    def _get_db_stats(self, cache_key):
-        """Get database statistics with optimized query"""
-        try:
-            start_of_today = datetime.combine(date.today(), datetime_time.min).timestamp()
-            with self.db_connection() as conn:
-                cursor = conn.cursor()
-                cursor.execute("""
-                    SELECT 
-                        COUNT(*) AS total,
-                        SUM(CASE WHEN unixtime >= %s THEN 1 ELSE 0 END) AS today,
-                        SUM(nuked = '1') AS nukes,
-                        SUM(nuked = '2') AS unnukes,
-                        SUM(nuked = '3') AS modnukes,
-                        SUM(nuked = '4') AS delpres,
-                        SUM(nuked = '5') AS undelpres,
-                        SUM(CASE WHEN url IS NOT NULL AND url != '' THEN 1 ELSE 0 END) AS url_count,
-                        (SELECT releasename FROM releases ORDER BY unixtime DESC LIMIT 1)
-                    FROM releases
-                """, (int(start_of_today),))
-                
-                result = cursor.fetchone()
-                if result:
-                    # Cache the successful result
-                    self._cached_stats = result
-                    self._last_cache_key = cache_key
-                return result
-                
-        except Exception as e:
-            self.log.error(f"Database stats error: {e}")
-            return None
+    def _get_db_stats(self):
+            """Read maintained counters (releases_stats) + two indexed lookups. Returns instantly."""
+            try:
+                start_of_today = datetime.combine(date.today(), datetime_time.min).timestamp()
+                with self.db_connection() as conn:
+                    cursor = conn.cursor()
+                    cursor.execute("""
+                        SELECT s.total, s.url_count, s.nukes, s.unnukes, s.modnukes,
+                            s.delpres, s.undelpres,
+                            (SELECT COUNT(*) FROM releases WHERE unixtime >= %s) AS today,
+                            (SELECT releasename FROM releases ORDER BY unixtime DESC LIMIT 1) AS last_pre
+                        FROM releases_stats s WHERE s.id = 1
+                    """, (int(start_of_today),))
+                    return cursor.fetchone()
+            except Exception as e:
+                self.log.error(f"Database stats error: {e}")
+                return None
 
     def db(self, irc, msg, args):
-        """Efficient stats with time-based cache invalidation"""
-        cache_key = int(time.time() // 60)  # Cache for 60 seconds
-        stats = self._get_db_stats_cached(cache_key)
-        if stats:
-            total, today, nuked, unnuked, modnuked, delpred, undelpred, url_count, last_pre = stats
-            # Convert None values to 0 for counts
-            total = total or 0
-            today = today or 0
-            nuked = nuked or 0
-            delpred = delpred or 0
-            undelpred = undelpred or 0
-            unnuked = unnuked or 0
-            modnuked = modnuked or 0
-            url_count = url_count or 0
-
-            irc.reply(
-                f"[ PRE DATABASE ] [ \x033RELEASES\x03: {self.human_readable_number(total)} ] "
-                f"[ \x033TODAY\x03: {self.human_readable_number(today)} ] [ \x0303URLS\x03: {self.human_readable_number(url_count)} ] [ \x0305NUKES\x03: {self.human_readable_number(nuked)} ] "
-                f"[ \x033UNNUKES\x03: {self.human_readable_number(unnuked)} ] [ \x034MODNUKES\x03: {self.human_readable_number(modnuked)} ] "
-                f"[ \x034DELPRES\x03: {self.human_readable_number(delpred)} ] [ \x033UNDELPRES\x03: {self.human_readable_number(undelpred)} ] "
-                f"[ \x0306Last Pre\x03: {last_pre or 'None'} ]"
-            )
-        else:
+        """preDB stats — reads maintained counters, returns instantly."""
+        stats = self._get_db_stats()
+        if not stats:
             irc.reply("Error retrieving database stats")
+            return
+
+        total, url_count, nuked, unnuked, modnuked, delpred, undelpred, today, last_pre = stats
+        hr = self.human_readable_number
+        irc.reply(
+            f"[ PRE DATABASE ] [ \x033RELEASES\x03: {hr(total or 0)} ] "
+            f"[ \x033TODAY\x03: {hr(today or 0)} ] [ \x0303URLS\x03: {hr(url_count or 0)} ] "
+            f"[ \x034NUKES\x03: {hr(nuked or 0)} ] [ \x033UNNUKES\x03: {hr(unnuked or 0)} ] "
+            f"[ \x035MODNUKES\x03: {hr(modnuked or 0)} ] [ \x034DELPRES\x03: {hr(delpred or 0)} ] "
+            f"[ \x033UNDELPRES\x03: {hr(undelpred or 0)} ] "
+            f"[ \x0306Last Pre\x03: {last_pre or 'None'} ]"
+        )
 
     def newnukes(self, irc, msg, args, nuke_id=None):
         """[<release_id>] - List pending nukes or show details of a specific one"""
@@ -3441,7 +3546,7 @@ class PreDBSQL(callbacks.Plugin):
                         
                         message = (
                             f"[ \x0305PENDING NUKE\x03 ] ID: {nuke_id_val} | {releasename} | "
-                            f"Reason: {reason} | Network: {nukenet} | Time: {unixtime}"  # CHANGED: {time_ago} to {unixtime}
+                            f"Reason: {reason} | Network: {nukenet} | Time: {self.format_unixtime(unixtime)}"
                         )
                         irc.reply(message, private=True)
                     except ValueError:
@@ -3463,8 +3568,11 @@ class PreDBSQL(callbacks.Plugin):
                     irc.reply(f"Sending {len(results)} pending nukes to {msg.nick}")
                     
                     for nuke_id, releasename, reason, nukenet, unixtime in results:
-                        # REMOVED: time_ago = self.format_time_ago(unixtime)
-                        message = f"[ ID: {nuke_id} ] [ Release: {releasename} ] [ Reason: {reason} => Network: {nukenet} ] [ Unixtime: {unixtime} ]"  # CHANGED: {time_ago} to {unixtime}
+                        message = (
+                            f"[ ID: {nuke_id} ] [ Release: {releasename} ] "
+                            f"[ Reason: {reason} => Network: {nukenet} ] "
+                            f"[ Time: {self.format_unixtime(unixtime)} ]"
+                        )
                         irc.reply(message, private=True)
 
         except mysql.connector.Error as e:
@@ -3479,17 +3587,31 @@ class PreDBSQL(callbacks.Plugin):
     # Use this to convert timestamp to unix timestamp https://www.epochconverter.com/
     # ===============================================================================
     @admin_only
-    def movenuke(self, irc, msg, args):
-        """<id> <unixtime> [<section>] - Move a pending nuke to main database with timestamp"""
-        
-        params, error = self._validate_move_args(args, '1')
-        if error:
-            irc.reply(error)
+    def movenuke(self, irc, msg, args, argtext=None):
+        """<id> [<unixtime>] [<section>] - Move a pending nuke to main database (pre time/section/size/files auto-filled from predb.club if omitted)"""
+
+        self.log.info(f"movenuke debug: args={args!r} argtext={argtext!r}")   # ← here
+
+        # ── Parse arguments ──────────────────────────────────────────────
+        parts = list(argtext) if argtext else []
+        if not parts:
+            irc.reply("Usage: +movenuke <id> [<unixtime>] [<section>]")
             return
 
-        nuke_id = params['id']
-        new_unixtime = params['unixtime']
-        section = params['section']
+        try:
+            nuke_id = int(parts[0])
+        except ValueError:
+            irc.reply("Error: ID must be a valid integer")
+            return
+
+        new_unixtime = None
+        section = None
+        rest = parts[1:]
+        if rest and rest[0].isdigit() and len(rest[0]) >= 9:  # looks like a unixtime
+            new_unixtime = int(rest[0])
+            rest = rest[1:]
+        if rest:
+            section = rest[0]
 
         try:
             with self.db_connection() as conn:
@@ -3508,13 +3630,32 @@ class PreDBSQL(callbacks.Plugin):
                     return
 
                 releasename, reason, nukenet, grp, nuked_type = result
-                
+
                 # Verify correct type
-                if nuked_type != params['expected_type']:
+                if nuked_type != '1':
                     type_names = {'1': 'nuke', '2': 'unnuke', '3': 'modnuke', '4': 'delpre', '5': 'undelpre'}
                     actual_type = type_names.get(nuked_type, 'unknown')
                     irc.reply(f"Error: ID {nuke_id} is a {actual_type}, not a nuke. Use +move{actual_type} instead.")
                     return
+
+                # ── Auto-lookup from predb.club if unixtime not supplied ─
+                source = "manual"
+                pre_row = None
+                if new_unixtime is None:
+                    pre_row = self._lookup_pre(releasename)
+                    if pre_row is None:
+                        irc.reply(f"Error: No pre found on predb.club/predb.net for '{releasename}'. "
+                                  f"Supply time manually: +movenuke {nuke_id} <unixtime> [<section>]")
+                        return
+                    new_unixtime = int(pre_row["preAt"])
+                    source = pre_row.get("_source", "predb")
+
+                # Typed section wins; otherwise take API cat (normalized to your scheme)
+                if section is None and pre_row and pre_row.get("cat"):
+                    section = self._normalize_section(pre_row["cat"], releasename)
+
+                api_size = pre_row.get("size") if pre_row else None
+                api_files = pre_row.get("files") if pre_row else None
 
                 # Check if release already exists in main database
                 cursor.execute("SELECT releasename FROM releases WHERE releasename = %s", (releasename,))
@@ -3524,10 +3665,11 @@ class PreDBSQL(callbacks.Plugin):
 
                 # Insert into main releases table
                 cursor.execute(
-                    """INSERT INTO releases 
-                       (releasename, section, unixtime, grp, reason, nukenet, nuked) 
-                       VALUES (%s, %s, %s, %s, %s, %s, %s)""",
-                    (releasename, section or "UNKNOWN", new_unixtime, grp, reason, nukenet, nuked_type),
+                    """INSERT INTO releases
+                       (releasename, section, unixtime, grp, reason, nukenet, nuked, size, files)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                    (releasename, section or "UNKNOWN", new_unixtime, grp,
+                     reason, nukenet, nuked_type, api_size, api_files),
                 )
 
                 if cursor.rowcount != 1:
@@ -3537,22 +3679,29 @@ class PreDBSQL(callbacks.Plugin):
 
                 # Delete from new_nukes
                 cursor.execute("DELETE FROM new_nukes WHERE id = %s", (nuke_id,))
-                
+
                 if cursor.rowcount != 1:
                     conn.rollback()
                     irc.reply("Error: Failed to delete from pending nukes")
                     return
-                    
+
                 conn.commit()
 
                 safe_section = section or "UNKNOWN"
-                irc.reply(f"Moved: {releasename} to main database | Section: {safe_section} | Unixtime: {new_unixtime}")
+                # Lookup the section color (falls back to plain name if not in the map)
+                section_formatted = self.section_colors.get(safe_section.upper(), safe_section)           
+
+                extra = f" | \x033INFO\x03: {api_size} MB Files, in {api_files} Files" if pre_row else ""
+                irc.reply(f"Moved: {releasename} to main database | Section: {section_formatted} | "
+                          f"Unixtime: {self.format_unixtime(new_unixtime)} [{source}]{extra}")
 
         except mysql.connector.Error as e:
             self.log.error(f"Database error {e.errno}: {e.msg}")
             irc.reply("Database error occurred")
         except ValueError as e:
             irc.reply(f"Invalid input: {e}")
+
+    movenuke = commands.wrap(movenuke, [many('something')])
 
     # ==========
     # Deletenuke
@@ -3872,16 +4021,28 @@ class PreDBSQL(callbacks.Plugin):
 # ==============
     @admin_only
     def movemodnuke(self, irc, msg, args):
-        """<id> <unixtime> [<section>] - Move a pending modnuke to main database with timestamp"""
-        
-        params, error = self._validate_move_args(args, '3')
-        if error:
-            irc.reply(error)
+        """<id> [<unixtime>] [<section>] - Move a pending modnuke to main database (pre time/section/size/files auto-filled from predb if omitted)"""
+
+        # ── Parse arguments (unixtime optional; auto-filled from predb) ──
+        parts = list(args) if args else []
+        if not parts:
+            irc.reply("Usage: +movemodnuke <id> [<unixtime>] [<section>]")
             return
 
-        modnuke_id = params['id']
-        new_unixtime = params['unixtime']
-        section = params['section']
+        try:
+            modnuke_id = int(parts[0])
+        except ValueError:
+            irc.reply("Error: ID must be a valid integer")
+            return
+
+        new_unixtime = None
+        section = None
+        rest = parts[1:]
+        if rest and rest[0].isdigit() and len(rest[0]) >= 9:  # looks like a unixtime
+            new_unixtime = int(rest[0])
+            rest = rest[1:]
+        if rest:
+            section = rest[0]
 
         try:
             with self.db_connection() as conn:
@@ -3900,13 +4061,32 @@ class PreDBSQL(callbacks.Plugin):
                     return
 
                 releasename, reason, nukenet, grp, nuked_type = result
-                
+
                 # Verify correct type
-                if nuked_type != params['expected_type']:
+                if nuked_type != '3':
                     type_names = {'1': 'nuke', '2': 'unnuke', '3': 'modnuke', '4': 'delpre', '5': 'undelpre'}
                     actual_type = type_names.get(nuked_type, 'unknown')
                     irc.reply(f"Error: ID {modnuke_id} is a {actual_type}, not a modnuke. Use +move{actual_type} instead.")
                     return
+
+                # ── Auto-lookup from predb if unixtime not supplied ─
+                source = "manual"
+                pre_row = None
+                if new_unixtime is None:
+                    pre_row = self._lookup_pre(releasename)
+                    if pre_row is None:
+                        irc.reply(f"Error: No pre found on predb.club/predb.net for '{releasename}'. "
+                                  f"Supply time manually: +movemodnuke {modnuke_id} <unixtime> [<section>]")
+                        return
+                    new_unixtime = int(pre_row["preAt"])
+                    source = pre_row.get("_source", "predb")
+
+                # Typed section wins; otherwise take API cat (normalized to your scheme)
+                if section is None and pre_row and pre_row.get("cat"):
+                    section = self._normalize_section(pre_row["cat"])
+
+                api_size = pre_row.get("size") if pre_row else None
+                api_files = pre_row.get("files") if pre_row else None
 
                 # Check if release already exists in main database
                 cursor.execute("SELECT releasename FROM releases WHERE releasename = %s", (releasename,))
@@ -3916,10 +4096,11 @@ class PreDBSQL(callbacks.Plugin):
 
                 # Insert into main releases table
                 cursor.execute(
-                    """INSERT INTO releases 
-                       (releasename, section, unixtime, grp, reason, nukenet, nuked) 
-                       VALUES (%s, %s, %s, %s, %s, %s, %s)""",
-                    (releasename, section or "UNKNOWN", new_unixtime, grp, reason, nukenet, nuked_type),
+                    """INSERT INTO releases
+                       (releasename, section, unixtime, grp, reason, nukenet, nuked, size, files)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                    (releasename, section or "UNKNOWN", new_unixtime, grp,
+                     reason, nukenet, nuked_type, api_size, api_files),
                 )
 
                 if cursor.rowcount != 1:
@@ -3929,16 +4110,20 @@ class PreDBSQL(callbacks.Plugin):
 
                 # Delete from new_nukes
                 cursor.execute("DELETE FROM new_nukes WHERE id = %s", (modnuke_id,))
-                
+
                 if cursor.rowcount != 1:
                     conn.rollback()
                     irc.reply("Error: Failed to delete from pending modnukes")
                     return
-                    
+
                 conn.commit()
 
                 safe_section = section or "UNKNOWN"
-                irc.reply(f"Moved: {releasename} to main database | Section: {safe_section} | Unixtime: {new_unixtime}")
+                section_formatted = self.section_colors.get(safe_section.upper(), safe_section)
+
+                extra = f" | \x033INFO\x03: {api_size} MB Files, in {api_files} Files" if pre_row else ""
+                irc.reply(f"Moved: {releasename} to main database | Section: {section_formatted} | "
+                          f"Unixtime: {self.format_unixtime(new_unixtime)} [{source}]{extra}")
 
         except mysql.connector.Error as e:
             self.log.error(f"Database error {e.errno}: {e.msg}")
