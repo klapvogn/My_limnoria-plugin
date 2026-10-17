@@ -25,6 +25,7 @@ from collections import OrderedDict
 from pathlib import Path
 from datetime import datetime, timezone
 import functools
+from difflib import SequenceMatcher
 
 # Load .env from the plugin directory
 plugin_dir = Path(__file__).parent
@@ -221,6 +222,18 @@ class PreDBSQL(callbacks.Plugin):
         'FLAC-FR', 'ABOOK', 'MVID', 'MViD', 'MDVDR', 'MBLURAY'
     }
 
+    # ── zenet genre listener ─────────────────────────────────────────
+    ZENET_NETWORK   = "zenet"              # supybot.networks name from Part 1
+    ZENET_ANNOUNCER = "TheAnnouncer"       # <-- zenet announcer nick
+    GENRE_THRESHOLD = 0.88
+    GENRE_WAIT_TIMES = [10, 20, 30, 40, 50]
+    GENRE_INITIAL_WAIT = 60                # let !addpre insert the release first
+
+    GENRE_ANNOUNCE_RE = re.compile(r'\(GENRE\)\s+\((.+)\)\s+\((?:\x03\d{0,2})?([^)]+)\)')
+    URL_ANNOUNCE_RE   = re.compile(r'\(URL\)\s+\((.+)\)\s+\((?:\x03\d{0,2})?(https?://[^)]+)\)')
+    INFO_ANNOUNCE_RE  = re.compile(r'\(INFO\)\s+\((.+)\)\s+\((?:\x03\d{0,2})?(\d+)\s+Files\)\s+\((?:\x03\d{0,2})?(\d+)\s+MB\)')
+    COLOR_CODE_RE = re.compile(r'\x03\d{0,2}')
+
     # ================
     # DECORATORS
     # ================
@@ -341,7 +354,13 @@ class PreDBSQL(callbacks.Plugin):
         self.link_pool = ThreadPoolExecutor(
             max_workers=6,
             thread_name_prefix='predb_links'
-        )        
+        )      
+
+        # Separate pool for zenet genre workers (they sleep up to ~210s each)
+        self.genre_pool = ThreadPoolExecutor(
+            max_workers=4,
+            thread_name_prefix='predb_genre'
+        )          
 
         # Track active tasks
         self._active_tasks = 0
@@ -3347,16 +3366,23 @@ class PreDBSQL(callbacks.Plugin):
         # Get cached IRC state
         irc_state = self._get_target_irc_state()
         
-        if irc_state:
+    #    if irc_state:
             # Format the announcement
-            announcement = f"[ {releasename} ]"
-            irc_state.queueMsg(ircmsgs.privmsg(target_channel, announcement))
+    #        announcement = f"[ {releasename} ]"
+    #        irc_state.queueMsg(ircmsgs.privmsg(target_channel, announcement))
             
             # Send the info line
-            info_line = f"[\x033 ADDED.INFO\x03: {size} \x033MB\x03, {files} \x033Files\x03 ]"
+    #        info_line = f"[\x033 ADDED.INFO\x03: {size} \x033MB\x03, {files} \x033Files\x03 ]"
+    #        irc_state.queueMsg(ircmsgs.privmsg(target_channel, info_line))
+    #    else:
+    #        self.log.error("Target network omg is not connected. Cannot announce info.")            
+
+        if irc_state:
+            # Single combined line: info -> releasename
+            info_line = f"[\x033 ADDED.INFO\x03: {size} \x033MB\x03, {files} \x033Files\x03 -> {releasename} ]"
             irc_state.queueMsg(ircmsgs.privmsg(target_channel, info_line))
         else:
-            self.log.error("Target network omg is not connected. Cannot announce info.")            
+            self.log.error("Target network omg is not connected. Cannot announce info.")    
 
     # =========================
     # ANNOUNCE GENRE TO CHANNEL
@@ -3375,7 +3401,7 @@ class PreDBSQL(callbacks.Plugin):
             irc_state.queueMsg(ircmsgs.privmsg(target_channel, announcement))
             
             # Send the genre line
-            genre_line = f"[ \x033ADDED GENRE\x03: {genre} ]"
+            genre_line = f"[ \x033ADDED.GENRE\x03: {genre} ]"
             irc_state.queueMsg(ircmsgs.privmsg(target_channel, genre_line))
         else:
             self.log.error("Target network omg is not connected. Cannot announce genre.")
@@ -3391,16 +3417,23 @@ class PreDBSQL(callbacks.Plugin):
         # Get cached IRC state
         irc_state = self._get_target_irc_state()
         
-        if irc_state:
+    #    if irc_state:
             # Format the announcement
-            announcement = f"[ {releasename} ]"
-            irc_state.queueMsg(ircmsgs.privmsg(target_channel, announcement))
+    #        announcement = f"[ {releasename} ]"
+    #        irc_state.queueMsg(ircmsgs.privmsg(target_channel, announcement))
             
             # Send the URL line
-            url_line = f"[ \x033ADDED.URL\x03: {url} ]"
+    #        url_line = f"[ \x033ADDED.URL\x03: {url} ]"
+    #        irc_state.queueMsg(ircmsgs.privmsg(target_channel, url_line))
+    #    else:
+    #        self.log.error("Target network omg is not connected. Cannot announce URL.")            
+
+        if irc_state:
+            # Single combined line: URL -> releasename
+            url_line = f"[ \x033ADDED.URL\x03: {url} -> {releasename} ]"
             irc_state.queueMsg(ircmsgs.privmsg(target_channel, url_line))
         else:
-            self.log.error("Target network omg is not connected. Cannot announce URL.")            
+            self.log.error("Target network omg is not connected. Cannot announce URL.")    
     # =====================
     # UNIFIED ANNOUNCEMENTS
     # =====================
@@ -3436,6 +3469,16 @@ class PreDBSQL(callbacks.Plugin):
         """Optimized message processing"""
         text = msg.args[1]
         channel = msg.args[0]
+
+        # ── zenet genre listener: update DB, log only to the Info channel ──
+        if irc.network == self.ZENET_NETWORK:
+            self.log.info(f"[zenet-dbg] nick={msg.nick!r} announcer={self.ZENET_ANNOUNCER!r} "
+                          f"chan={channel!r} match={msg.nick.lower() == self.ZENET_ANNOUNCER.lower()} "
+                          f"text={text!r}")
+        if irc.network == self.ZENET_NETWORK:
+            if msg.nick.lower() == self.ZENET_ANNOUNCER.lower():
+                self._handle_zenet_genre(irc, text)
+            return  # zenet is listen-only; never fall through to synirc logic
         
         # Store for command handlers
         self.irc = irc
@@ -3452,6 +3495,276 @@ class PreDBSQL(callbacks.Plugin):
         if now - self._last_memory_check > 300:
             self._clean_expired_cache_entries()
             self._last_memory_check = now
+
+    # ========================
+    # ZENET GENRE LISTENER
+    # ========================
+    def _handle_zenet_genre(self, irc, text):
+        """Parse a zenet (GENRE)/(URL)/(INFO) announce and queue a fuzzy update."""
+        clean = self.COLOR_CODE_RE.sub('', text)
+
+        # (URL) announce -> fuzzy-match, set url
+        url_m = self.URL_ANNOUNCE_RE.search(clean)
+        if url_m:
+            self.genre_pool.submit(self._update_url_fuzzy, url_m.group(1), url_m.group(2))
+            return
+
+        # (INFO) announce -> fuzzy-match, set files + size
+        info_m = self.INFO_ANNOUNCE_RE.search(clean)
+        if info_m:
+            self.genre_pool.submit(
+                self._update_info_fuzzy, info_m.group(1), info_m.group(2), info_m.group(3)
+            )
+            return
+
+        match = self.GENRE_ANNOUNCE_RE.search(clean)
+        if not match:
+            return
+
+        releasename_spam = match.group(1)
+        genre_raw = match.group(2)
+        genre = genre_raw.replace("/", "_")
+
+        if genre_raw.strip() == "N/A":
+            self._zlog(f"[\x0308~\x03] \x0308Skipped (N/A genre)\x03: {releasename_spam}")
+            return
+
+    #    self._zlog(f"[\x0303+\x03] \x0303Found\x03: {releasename_spam}")
+    #    self._zlog(f"    \x0303Genre\x03: \x0304{genre_raw}\x03 -> \x0303{genre}\x03")
+
+        self._zlog(f"[ \x0303ADDED.GENRE\x03: {genre} -> {releasename_spam} ]")    
+
+        # Run the DB match/update off the IRC thread
+        self.genre_pool.submit(self._update_genre_fuzzy, irc, releasename_spam, genre)
+
+    def _zlog(self, text):
+        """Send a genre status line to InfoannounceChannel on the 'omg' network only.
+        Resolves by network name directly so it can never fall back to the
+        triggering (zenet) connection."""
+        target = None
+        for irc_state in world.ircs:
+            if irc_state.network == "omg" and self._is_irc_connected(irc_state):
+                target = irc_state
+                break
+        if target:
+            target.queueMsg(
+                ircmsgs.privmsg(self.registryValue('InfoannounceChannel'), text)
+            )
+        else:
+            self.log.warning(f"[zenet-genre] 'omg' network not available: {text}")
+
+    def _find_matching_release(self, releasename_spam, genre):
+        """Fuzzy-match the spammed name against releases. Returns (name, score) or (None, 0)."""
+        try:
+            with self.db_connection() as conn:
+                cursor = conn.cursor()
+                min_len = len(releasename_spam) - 25
+                max_len = len(releasename_spam) + 25
+
+                cursor.execute(
+                    """SELECT releasename FROM releases
+                       WHERE LENGTH(releasename) BETWEEN %s AND %s
+                       AND (genre IS NULL OR genre = '' OR genre = %s)
+                       ORDER BY unixtime DESC
+                       LIMIT 500""",
+                    (min_len, max_len, genre),
+                )
+                candidates = cursor.fetchall()
+
+                if not candidates:
+                    cursor.execute(
+                        """SELECT releasename FROM releases
+                           WHERE LENGTH(releasename) BETWEEN %s AND %s
+                           ORDER BY unixtime DESC
+                           LIMIT 500""",
+                        (min_len, max_len),
+                    )
+                    candidates = cursor.fetchall()
+
+            if not candidates:
+                return None, 0
+
+            best_match, best_score = None, 0
+            spam_lower = releasename_spam.lower()
+            for (db_release,) in candidates:
+                score = SequenceMatcher(None, spam_lower, db_release.lower()).ratio()
+                if score > best_score:
+                    best_score, best_match = score, db_release
+            return best_match, best_score
+
+        except mysql.connector.Error as err:
+            self._zlog(f"\x0304[DB ERROR]\x03 Finding match: {err}")
+            return None, 0
+
+    def _find_release_any(self, releasename_spam):
+        """Genre-agnostic fuzzy match (for URL/INFO). Returns (name, score) or (None, 0)."""
+        try:
+            with self.db_connection() as conn:
+                cursor = conn.cursor()
+                min_len = len(releasename_spam) - 10
+                max_len = len(releasename_spam) + 10
+                cursor.execute(
+                    """SELECT releasename FROM releases
+                       WHERE LENGTH(releasename) BETWEEN %s AND %s
+                       ORDER BY unixtime DESC
+                       LIMIT 500""",
+                    (min_len, max_len),
+                )
+                candidates = cursor.fetchall()
+
+            if not candidates:
+                return None, 0
+
+            best_match, best_score = None, 0
+            spam_lower = releasename_spam.lower()
+            for (db_release,) in candidates:
+                score = SequenceMatcher(None, spam_lower, db_release.lower()).ratio()
+                if score > best_score:
+                    best_score, best_match = score, db_release
+            return best_match, best_score
+
+        except mysql.connector.Error as err:
+            self._zlog(f"\x0304[DB ERROR]\x03 Finding match: {err}")
+            return None, 0
+
+    def _update_url_fuzzy(self, releasename_spam, url, max_attempts=5):
+        """Wait for the release to land, fuzzy-match, set url. Output -> Info channel."""
+        time.sleep(self.GENRE_INITIAL_WAIT)
+        wait_times = self.GENRE_WAIT_TIMES
+        attempt = 0
+        while attempt < max_attempts:
+            matched_release, score = self._find_release_any(releasename_spam)
+            if matched_release and score >= self.GENRE_THRESHOLD:
+                try:
+                    with self.db_connection() as conn:
+                        cursor = conn.cursor()
+                        cursor.execute(
+                            "UPDATE releases SET url = %s WHERE releasename = %s",
+                            (url, matched_release),
+                        )
+                        conn.commit()
+                    self._zlog(f"[ \x033ADDED.URL\x03: {url} -> {matched_release} ]")
+                    return
+                except mysql.connector.Error as err:
+                    self._zlog(f"\x0304[DB ERROR]\x03 {matched_release}: {err}")
+                    return
+            else:
+                attempt += 1
+                if attempt < max_attempts:
+                    time.sleep(wait_times[min(attempt - 1, len(wait_times) - 1)])
+                else:
+                    self._zlog(f"[\x0304-\x03] URL no match (best: {score:.2%}): \x0304{releasename_spam}\x03")
+
+    def _update_info_fuzzy(self, releasename_spam, files, size, max_attempts=5):
+        """Wait for the release to land, fuzzy-match, set files+size. Output -> Info channel."""
+        time.sleep(self.GENRE_INITIAL_WAIT)
+        wait_times = self.GENRE_WAIT_TIMES
+        attempt = 0
+        while attempt < max_attempts:
+            matched_release, score = self._find_release_any(releasename_spam)
+            if matched_release and score >= self.GENRE_THRESHOLD:
+                try:
+                    with self.db_connection() as conn:
+                        cursor = conn.cursor()
+                        cursor.execute(
+                            "UPDATE releases SET files = %s, size = %s WHERE releasename = %s",
+                            (files, size, matched_release),
+                        )
+                        conn.commit()
+                    self._zlog(
+                        f"[\x033 ADDED.INFO\x03: {size} \x033MB\x03, {files} \x033Files\x03 "
+                        f"-> {matched_release} ]"
+                    )
+                    return
+                except mysql.connector.Error as err:
+                    self._zlog(f"\x0304[DB ERROR]\x03 {matched_release}: {err}")
+                    return
+            else:
+                attempt += 1
+                if attempt < max_attempts:
+                    time.sleep(wait_times[min(attempt - 1, len(wait_times) - 1)])
+                else:
+                    self._zlog(f"[\x0304-\x03] INFO no match (best: {score:.2%}): \x0304{releasename_spam}\x03")
+
+    def _find_all_matches(self, releasename_spam, genre, threshold):
+        """Return [(releasename, score), ...] for ALL releases >= threshold
+        that still need this genre (NULL/empty/already-equal)."""
+        try:
+            with self.db_connection() as conn:
+                cursor = conn.cursor()
+                min_len = len(releasename_spam) - 25
+                max_len = len(releasename_spam) + 25
+                cursor.execute(
+                    """SELECT releasename FROM releases
+                       WHERE LENGTH(releasename) BETWEEN %s AND %s
+                       AND (genre IS NULL OR genre = '' OR genre = %s)
+                       ORDER BY unixtime DESC
+                       LIMIT 500""",
+                    (min_len, max_len, genre),
+                )
+                candidates = cursor.fetchall()
+
+            matches = []
+            spam_lower = releasename_spam.lower()
+            for (db_release,) in candidates:
+                sc = SequenceMatcher(None, spam_lower, db_release.lower()).ratio()
+                if sc >= threshold:
+                    matches.append((db_release, sc))
+            return matches
+        except mysql.connector.Error as err:
+            self._zlog(f"\x0304[DB ERROR]\x03 Finding matches: {err}")
+            return []
+
+    def _update_genre_fuzzy(self, irc, releasename_spam, genre, max_attempts=5):
+        """Wait for the release to land, fuzzy-match, set genre. Output -> Info channel."""
+        time.sleep(self.GENRE_INITIAL_WAIT)
+
+        threshold = self.GENRE_THRESHOLD
+        wait_times = self.GENRE_WAIT_TIMES
+        attempt = 0
+
+        while attempt < max_attempts:
+            matched_release, score = self._find_matching_release(releasename_spam, genre)
+
+            if matched_release and score >= threshold:
+                # Stamp genre on ALL variants above threshold (WEB + FLAC etc.)
+                all_matches = self._find_all_matches(releasename_spam, genre, threshold)
+                try:
+                    with self.db_connection() as conn:
+                        cursor = conn.cursor()
+                        for rel, sc in all_matches:
+                            cursor.execute(
+                                "UPDATE releases SET genre = %s WHERE releasename = %s",
+                                (genre, rel),
+                            )
+                        conn.commit()
+                    for rel, sc in all_matches:
+                        self._zlog(f"[ \x033GENRE\x03: {genre} -> {rel} ]")
+                    return
+                except mysql.connector.Error as err:
+                    self._zlog(f"\x0304[DB ERROR]\x03 {matched_release}: {err}")
+                    return
+
+                except mysql.connector.Error as err:
+                    self._zlog(f"\x0304[DB ERROR]\x03 {matched_release}: {err}")
+                    return
+            else:
+                attempt += 1
+                if attempt < max_attempts:
+                    wait = wait_times[min(attempt - 1, len(wait_times) - 1)]
+                    self._zlog(
+                        f"[\x0308?\x03] No match found (best: {score:.2%}), "
+                        f"retrying in {wait}s ({attempt}/{max_attempts}): "
+                        f"\x0308{releasename_spam}\x03"
+                    )
+                    time.sleep(wait)
+                else:
+                    self._zlog(
+                        f"[\x0304-\x03] No match after {max_attempts} attempts "
+                        f"(best: {score:.2%}): \x0304{releasename_spam}\x03"
+                    )
+                    if matched_release:
+                        self._zlog(f"    \x0308Best candidate\x03: {matched_release}")
 
     def _clean_expired_cache_entries(self):
         """Clean expired entries from release cache"""
@@ -4700,7 +5013,10 @@ class PreDBSQL(callbacks.Plugin):
             self.thread_pool.shutdown(wait=True, cancel_futures=False)
         
         if hasattr(self, 'link_pool'):
-            self.link_pool.shutdown(wait=True, cancel_futures=False)
+            self.link_pool.shutdown(wait=False, cancel_futures=True)
+        
+        if hasattr(self, 'genre_pool'):
+            self.genre_pool.shutdown(wait=False, cancel_futures=True)
         
         if hasattr(self, 'session'):
             self.session.close()
