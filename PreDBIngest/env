@@ -1,0 +1,9 @@
+MYSQL_HOST=localhost
+MYSQL_DATABASE=predb
+MYSQL_USER=predb
+MYSQL_PASSWORD=xxxxxxx
+MYSQL_PORT=3306
+# TMDB API (optional - IMDb works without this)
+TMDB_API_KEY=xxxxxxx
+# Discogs API credentials
+DISCOGS_TOKEN=xxxxxxx
